@@ -1,6 +1,7 @@
 from typing import NamedTuple
 
 import numpy as np
+from numba import njit
 
 from RoarSim import SimBatch
 
@@ -17,6 +18,7 @@ class TrainingStep(NamedTuple):
     completion_times_seconds: np.ndarray
 
 
+@njit(nogil=True, cache=True)
 def project_segments(position, segments, starts, vectors, length_squared, progress_arc, segment_lengths):
     count, width = segments.shape
     nearest, segment = np.empty(count, np.int64), np.empty(count, np.int64)
@@ -37,6 +39,7 @@ def project_segments(position, segments, starts, vectors, length_squared, progre
     return nearest, segment, progress, best
 
 
+@njit(nogil=True, cache=True)
 def course_ahead(position, speed, progress, distance_scale, progress_arc, segment_lengths, course_points, course_delta):
     count, ahead, lanes = len(progress), len(distance_scale), course_points.shape[1]
     length = progress_arc[-1]

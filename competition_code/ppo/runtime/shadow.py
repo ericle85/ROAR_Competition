@@ -1,73 +1,147 @@
 import json
 from http.server import BaseHTTPRequestHandler, HTTPServer
-import numpy as np
-from RoarSim import SimBatch
+from itertools import product
 from pathlib import Path
 
-def default_paths():
-    data = Path(__file__).parent / "RoarSim" / "data"
-    return tuple(str(data / name) for name in ("linux/libroarsim.so", "linux/track.bin", "setup_0.bin", "friction_0.txt", "spawn_0.bin"))
+import numpy as np
+import torch
+from torch import nn
+from RoarSim import SimBatch
+from monza_env.action_parser import SteeringBlend
+from monza_env.batch import BatchMonzaEnv
+from monza_env.env import MonzaEnv, default_paths
 
-batch = SimBatch(default_paths(), 2, 1)
-indices = np.array([0,1])
-reference, shadow = batch.sims
-def correct(sim, pose, rotation, velocity, angular):
-    sim.teleport(pose, rotation)
-    sim.set_linear_velocity(velocity)
-    sim.set_angular_velocity(np.rad2deg(angular))
 
-errors = []
-try:
-    for tick in range(100):
-        reference.read()
-        s = reference.state
-        correct(shadow, s[:3], s[3:6], s[6:9], s[13:16])
-        if tick == 0:
-            assert np.linalg.norm(np.asarray(shadow.state[:3])-s[:3]) < .001
-        control = (.14 if tick > 70 else .001, 1, 0)
-        reference.frame(*control)
-        shadow.frame(*control)
-        t = batch.tire_state(indices)
-        errors.append(abs(t[0]-t[1]))
-    errors = np.asarray(errors)
-    assert np.isfinite(errors).all()
-    print("Synced twin check: absolute tire error p95 by channel",np.percentile(errors,95,axis=0).tolist(),flush=True)
-finally:
-    batch.close()
+assets = Path(__file__).resolve().parent.parent
+reverse_brake = -2.0
+grid = np.array(list(product(
+    (-1, -.5, -.25, -.1, 0, .1, .25, .5, 1),
+    (reverse_brake, -1, -.5, 0, .5, 1),
+)), dtype=np.float32)
+stats = json.loads((assets / "BOOK_KEEPING_VARS.json").read_text())["obs_running_stats"]
+mean = np.array(stats["mean"], dtype=np.float32)
+variance = np.asarray(stats["var"], dtype=np.float64) / (stats["count"] - 1)
+std = np.sqrt(np.where(variance == 0, 1, variance)).astype(np.float32)
+torch.set_num_threads(1)
+torch.set_num_interop_threads(1)
+layers = [layer for width in (mean.size, 512, 512, 512)
+          for layer in (nn.Linear(width, 512), nn.ReLU())]
+model = nn.Sequential(*layers, nn.Linear(512, len(grid)), nn.Softmax(dim=-1)).eval()
+weights = torch.load(assets / "PPO_POLICY.pt", map_location="cpu", weights_only=True)
+model.load_state_dict({name.removeprefix("model."): value for name, value in weights.items()})
 
-batch = SimBatch(default_paths(), 1, 1)
-indices = np.array([0])
-shadow = batch.sims[0]
+
+class Controller:
+    def __init__(self):
+        self.blend = SteeringBlend(grid, .4)
+        self.twin = SimBatch(default_paths(), 2, 1)
+        self.reference, self.shadow = self.twin.sims
+        for _ in range(20):
+            self.reference.frame(0.0, 1.0, 0.0, False, True)
+        self.indices = np.array([0,1])
+        self.env = MonzaEnv(paths=("carla",))
+        self.batch = BatchMonzaEnv(1, 1, 123, env=self.env, simulator=lambda *_: None)
+        self.tick = 0
+        self.segment = None
+        self.controls = np.zeros((1, 3), dtype=np.float32)
+        self.previous_position = None
+        self.synced = None
+
+    @torch.inference_mode()
+    def step(self, state, hit):
+        x, y, z, vx, vy, vz, roll, pitch, yaw, wx, wy, wz = state
+        native = self.reference.state
+        p, v = np.array([[x, y, z]]), np.array([[vx, vy, vz]])
+        rpy = np.deg2rad(np.array([native[5], -native[3], -native[4]]))
+        synced = (tuple(p[0]) == (native[0], -native[1], native[2])
+                  and tuple(v[0]) == (native[6], -native[7], native[8])
+                  and np.allclose(state[6:9], rpy, rtol=0.0, atol=1e-6))
+        if synced != self.synced:
+            print(f"Reference synced={synced} at tick {self.tick}", flush=True)
+            self.synced = synced
+        if synced:
+            roll, pitch, yaw = rpy
+            angular = np.array([[-native[13], native[14], -native[15]]])
+            hit = any(native[9:12])
+        else:
+            pose = (-np.rad2deg(pitch), -np.rad2deg(yaw), np.rad2deg(roll))
+            self.reference.teleport((x, -y, z), pose)
+            self.reference.set_linear_velocity((vx, -vy, vz))
+            self.reference.set_angular_velocity(np.rad2deg([wx, -wy, -wz]))
+            angular = np.array([[-wx, -wy, wz]])
+        reset = self.previous_position is None or np.linalg.norm(p - self.previous_position) > 10
+        if reset:
+            self.shadow.reset()
+        else:
+            self.shadow.frame(*self.reference_action)
+        tires = self.twin.tire_state(self.indices)[0 if synced else 1]
+        self.shadow.teleport((x, -y, z), (-np.rad2deg(pitch), -np.rad2deg(yaw), np.rad2deg(roll)))
+        self.shadow.set_linear_velocity((vx, -vy, vz))
+        self.shadow.set_angular_velocity(np.rad2deg([-angular[0,0], angular[0,1], -angular[0,2]]))
+        yaw = np.array([yaw])
+        if reset:
+            self.segment = None
+            self.previous_velocity = v
+            self.controls.fill(0)
+        segments = self.batch.track_segments if self.segment is None else self.batch.local_segments[self.segment]
+        nearest, segment, progress, offset = self.batch.project(p, segments)
+        if self.segment is None or (0 < nearest.item() < 32 and
+                                    offset.item() <= (float(self.env.half_widths[segment.item()]) + 10)**2):
+            self.segment, self.progress = segment.item(), progress
+        action = None
+        if self.tick < 2:
+            self.controls[0] = (0.,1.,0.)
+            action = dict(steer=0., throttle=1., brake=0., hand_brake=0., reverse=self.tick==0, target_gear=1)
+        else:
+            speed = np.linalg.norm(v, axis=1)
+            obs = self.batch.observe_sophy(p, yaw, v, angular, speed, np.array([hit]),
+                                           self.previous_velocity, self.progress, self.controls)
+            obs = np.column_stack((obs,tires[None,:]))
+            probabilities = model(torch.from_numpy(np.clip((obs-mean)/std,-5,5))).numpy()
+            steer,drive = self.blend(probabilities,probabilities.argmax(axis=1))[0]
+            reverse = bool(drive <= reverse_brake)
+            control = np.array([np.clip(steer*1.1,-1,1),
+                                1. if reverse else min(1.,max(drive,0)*1.0),
+                                1. if reverse else min(1.,max(-drive,0)*.94)],dtype=np.float32)
+            self.controls[0] = control
+            steer,throttle,brake = map(float,control)
+            action = dict(steer=steer, throttle=throttle, brake=brake, hand_brake=0., reverse=reverse)
+        if action is not None:
+            self.reference_action = (action["steer"], action["throttle"], action["brake"], action["reverse"])
+        self.reference.frame(*self.reference_action)
+        self.previous_position, self.previous_velocity = p, v
+        self.tick += 1
+        return action
+
 
 class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         try:
-            n = int(self.headers.get("Content-Length","0"))
+            n = int(self.headers.get("Content-Length", "0"))
             if self.path != "/tick" or not 0 < n < 4096:
                 raise ValueError()
             data = json.loads(self.rfile.read(n))
-            x = np.asarray(data["state"], dtype=float)
-            if x.shape != (15,) or not np.isfinite(x).all() or np.any(abs(x[12:])>1):
+            state = np.asarray(data["state"], dtype=np.float64)
+            hit = data["hit"]
+            if state.shape != (12,) or not np.isfinite(state).all() or type(hit) is not bool:
                 raise ValueError()
-            if data["reset"]:
-                shadow.reset()
-            else:
-                shadow.frame(*x[12:])
-            tire = batch.tire_state(indices)[0]
-            error = float(np.linalg.norm(np.asarray(shadow.state[:3])-x[:3]))
-            correct(shadow, x[:3], x[3:6], x[6:9], x[9:12])
-            if not np.isfinite(tire).all():
+            if np.max(np.abs(state)) > 1e6:
                 raise ValueError()
-            out = json.dumps([tire.tolist(), error]).encode()
-        except (ValueError, KeyError, TypeError):
+        except (KeyError, ValueError, TypeError, OverflowError):
             self.send_error(400)
             return
+        out = json.dumps(controller.step(state, hit), allow_nan=False).encode()
         self.send_response(200)
-        self.send_header("Content-Length",str(len(out)))
+        self.send_header("Content-Length", str(len(out)))
         self.end_headers()
         self.wfile.write(out)
 
-    def log_message(self,*args):
+    def log_message(self, *args):
         pass
 
-HTTPServer(("0.0.0.0",8766),Handler).serve_forever()
+
+if __name__ == "__main__":
+    controller = Controller()
+    with HTTPServer(("0.0.0.0", 8766), Handler) as server:
+        print("Policy ready", flush=True)
+        server.serve_forever()
