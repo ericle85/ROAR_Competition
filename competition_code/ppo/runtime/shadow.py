@@ -92,7 +92,7 @@ class Controller:
         if self.tick < 2:
             self.controls[0] = (0.,1.,0.)
             action = dict(steer=0., throttle=1., brake=0., hand_brake=0., reverse=self.tick==0, target_gear=1)
-        elif (self.tick - 2) % 2 == 0:
+        else:
             speed = np.linalg.norm(v, axis=1)
             obs = self.batch.observe_sophy(p, yaw, v, angular, speed, np.array([hit]),
                                            self.previous_velocity, self.progress, self.controls)
@@ -100,9 +100,9 @@ class Controller:
             probabilities = model(torch.from_numpy(np.clip((obs-mean)/std,-5,5))).numpy()
             steer,drive = self.blend(probabilities,probabilities.argmax(axis=1))[0]
             reverse = bool(drive <= reverse_brake)
-            control = np.array([np.clip(steer,-1,1),
-                                1. if reverse else min(1.,max(drive,0)),
-                                1. if reverse else min(1.,max(-drive,0))],dtype=np.float32)
+            control = np.array([np.clip(steer*1.1,-1,1),
+                                1. if reverse else min(1.,max(drive,0)*1.06),
+                                1. if reverse else min(1.,max(-drive,0)*.94)],dtype=np.float32)
             self.controls[0] = control
             steer,throttle,brake = map(float,control)
             action = dict(steer=steer, throttle=throttle, brake=brake, hand_brake=0., reverse=reverse)
