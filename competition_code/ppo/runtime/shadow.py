@@ -31,9 +31,19 @@ weights = torch.load(assets / "PPO_POLICY.pt", map_location="cpu", weights_only=
 model.load_state_dict({name.removeprefix("model."): value for name, value in weights.items()})
 
 
+def tune_controls(controls):
+    steer, drive = controls.T
+    steer[:] = np.copysign(np.abs(steer) ** .8364, steer) * .9901
+    throttle = drive > 0
+    drive[throttle] = (drive[throttle] * 1.0011) ** .9609
+    braking = (drive < 0) & (drive > reverse_brake)
+    drive[braking] = -((-drive[braking]) ** 1.1492).astype(np.float64) * 1.006
+    return controls
+
+
 class Controller:
     def __init__(self):
-        self.blend = SteeringBlend(grid, .4)
+        self.blend = SteeringBlend(grid, .3629)
         self.twin = SimBatch(default_paths(), 2, 1)
         self.reference, self.shadow = self.twin.sims
         for _ in range(20):
@@ -98,7 +108,8 @@ class Controller:
                                            self.previous_velocity, self.progress, self.controls)
             obs = np.column_stack((obs,tires[None,:]))
             probabilities = model(torch.from_numpy(np.clip((obs-mean)/std,-5,5))).numpy()
-            steer,drive = self.blend(probabilities,probabilities.argmax(axis=1))[0]
+            blended = self.blend(probabilities, probabilities.argmax(axis=1))
+            steer, drive = tune_controls(blended)[0]
             reverse = bool(drive <= reverse_brake)
             control = np.array([np.clip(steer*1.405,-1,1),
                                 1. if reverse else min(1.,max(drive,0)*1.045),

@@ -2,7 +2,7 @@ import unittest
 
 import numpy as np
 
-from shadow import Controller
+from shadow import Controller, tune_controls
 
 
 def sensor_state(controller):
@@ -14,6 +14,11 @@ def sensor_state(controller):
 
 
 class ControllerTest(unittest.TestCase):
+    def test_tune_curves_leave_coast_and_reverse_drive_unchanged(self):
+        actions = np.array([[-.25, 1.], [.5, .5], [.5, 0.], [-.25, -.5], [0., -2.]], dtype=np.float32)
+        expected = [[-.310539, 1.001057], [.554495, .514279], [.554495, 0.], [-.310539, -.453580], [0., -2.]]
+        np.testing.assert_allclose(tune_controls(actions), expected, atol=1e-6, rtol=0)
+
     def controller(self):
         controller = Controller()
         self.addCleanup(controller.twin.close)
