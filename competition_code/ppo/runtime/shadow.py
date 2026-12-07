@@ -41,6 +41,35 @@ def tune_controls(controls):
     return controls
 
 
+TRAJECTORY_CENTERS = np.array((900.0, 951.0, 1000.0, 1070.0, 5350.0, 5410.0, 5468.0, 5515.0, 5575.0, 1350.0, 1500.0, 1690.0, 2660.0, 2785.0, 2890.0, 3795.0, 3875.0, 3980.0))
+TRAJECTORY_WIDTHS = np.array((25.0, 30.0, 27.0, 33.0, 28.0, 35.0, 25.0, 24.0, 24.0, 75.0, 70.0, 55.0, 65.0, 55.0, 55.0, 65.0, 55.0, 70.0))
+TRAJECTORY = np.array([
+    [0.0, 0.0, 0.11704653480934077, 0.0, -0.03646682319140843],
+    [0.014365349073093189, 0.0, 0.0, 0.0, -0.036591814246969],
+    [-0.001235542765007848, 0.0, -0.07041192170561808, 0.06284235365604954, -0.029534375683519336],
+    [0.0, -0.046953766227119775, 0.0, 0.02138272963577446, 0.11357190489906922],
+    [0.0, 0.1053789888262716, 0.0, 0.0, 0.0],
+    [-0.016526696903547935, 0.014727985410023655, 0.07269047003261185, 0.0, 0.0058471410235568545],
+    [0.0004722794763418811, 0.12215871939513381, 0.0, 0.0, 0.0],
+    [0.0, -0.034346868409380275, 0.0, 0.0, 0.0],
+    [-0.08, -0.12105493953335054, 0.0, 0.052325014527150694, 0.0],
+    [0.0, 0.017659218139857043, 0.0, 0.0, -0.03301080972326328],
+    [-0.0455, 0.039750506919347776, 0.0, 0.0, -0.0017454673412295354],
+    [0.0, 0.0, 0.0, 0.0, 0.0],
+    [0.0, 0.0, -0.2420292775140779, -0.03537020645842627, 0.0],
+    [0.0, 0.05624849674155985, -0.041382801857979254, 0.0, 0.0],
+    [0.037189460259936725, 0.0, 0.0, 0.0, 0.08262599728004656],
+    [0.0, 0.0, 0.0, 0.0, 0.0],
+    [0.0, 0.0, 0.0, 0.0, 0.0],
+    [0.0, -0.11199999999999999, 0.0, 0.0, 0.10248907446013977],
+])
+
+
+def trajectory_basis(progress):
+    distance = np.asarray(progress)[..., None]
+    return np.maximum(0., 1. - ((distance - TRAJECTORY_CENTERS) / TRAJECTORY_WIDTHS) ** 2) ** 2
+
+
 class Controller:
     def __init__(self):
         self.blend = SteeringBlend(grid, .3629)
@@ -51,6 +80,12 @@ class Controller:
         self.indices = np.array([0,1])
         self.env = MonzaEnv(paths=("carla",))
         self.batch = BatchMonzaEnv(1, 1, 123, env=self.env, simulator=lambda *_: None)
+        tangent = np.asarray(self.env.tangents)
+        normals = np.column_stack((-tangent[:, 1], tangent[:, 0], np.zeros(len(tangent))))
+        lateral = trajectory_basis(self.env.progress_arc[:-1]) @ TRAJECTORY[:, 1]
+        self.env.course_points = self.env.course_points + (lateral[:, None] * normals)[:, None, :]
+        self.batch.course_delta = np.roll(self.env.course_points, -1, axis=0) - self.env.course_points
+        self.distance_scale = self.batch.distance_scale.copy()
         self.tick = 0
         self.segment = None
         self.controls = np.zeros((1, 3), dtype=np.float32)
@@ -103,6 +138,8 @@ class Controller:
             self.controls[0] = (0.,1.,0.)
             action = dict(steer=0., throttle=1., brake=0., hand_brake=0., reverse=self.tick==0, target_gear=1)
         else:
+            preview, _, brake, pickup, turn = trajectory_basis(self.progress.item()) @ TRAJECTORY
+            self.batch.distance_scale = self.distance_scale * (1. + preview)
             speed = np.linalg.norm(v, axis=1)
             obs = self.batch.observe_sophy(p, yaw, v, angular, speed, np.array([hit]),
                                            self.previous_velocity, self.progress, self.controls)
@@ -110,6 +147,9 @@ class Controller:
             probabilities = model(torch.from_numpy(np.clip((obs-mean)/std,-5,5))).numpy()
             blended = self.blend(probabilities, probabilities.argmax(axis=1))
             steer, drive = tune_controls(blended)[0]
+            if drive > -1.99:
+                drive = np.clip(drive + brake * max(-drive, 0.) + pickup * (1. - abs(drive)), -1., 1.)
+                steer *= 1. + turn
             reverse = bool(drive <= reverse_brake)
             control = np.array([np.clip(steer*1.405,-1,1),
                                 1. if reverse else min(1.,max(drive,0)*1.045),
