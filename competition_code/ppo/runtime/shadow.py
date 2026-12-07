@@ -41,6 +41,35 @@ def tune_controls(controls):
     return controls
 
 
+TRAJECTORY_CENTERS = np.array((900.0, 951.0, 1000.0, 1070.0, 5350.0, 5410.0, 5468.0, 5515.0, 5575.0, 1350.0, 1500.0, 1690.0, 2660.0, 2785.0, 2890.0, 3795.0, 3875.0, 3980.0))
+TRAJECTORY_WIDTHS = np.array((25.0, 30.0, 27.0, 33.0, 28.0, 35.0, 25.0, 24.0, 24.0, 75.0, 70.0, 55.0, 65.0, 55.0, 55.0, 65.0, 55.0, 70.0))
+TRAJECTORY = np.array([
+    [0.0, 0.0, 0.12132177577646117, 0.0, 0.002590842058422957],
+    [0.026533606300394082, -0.05778612166062684, 0.0, 0.08449138041260161, 0.0],
+    [0.012460278898431452, 0.0, -0.06038660477245533, 0.0, 0.0],
+    [-0.00464155865366933, 0.0, 0.0410647531137264, 0.0, 0.0],
+    [-0.12, 0.005248176991982229, 0.09779919661386928, -0.1805865933224184, 0.07304760313461947],
+    [-0.015291526697771032, 0.0, 0.05049863946282156, -0.22424729572538546, 0.028836719563511144],
+    [0.0221915162517938, 0.0, -0.08200005053171917, 0.04812910949164035, 0.07749732115941663],
+    [0.06742146817391682, 0.0, -0.2748238106985925, -0.024642065586841948, -0.06059669005612101],
+    [-0.019387091439777793, 0.17636329467254258, -0.012880398599889653, -0.014748827657525748, 0.0],
+    [0.0, -0.009492717614672658, -0.1970675431841166, 0.0, -0.03544933496768769],
+    [0.0, 0.0, 0.0, 0.0, 0.0],
+    [0.0, 0.11199999999999999, 0.0, 0.0, 0.0],
+    [0.0, 0.0, 0.0, 0.0, 0.0],
+    [0.0, 0.0, 0.0, 0.0, 0.0],
+    [0.01917577159380659, 0.0, -0.07809418872153481, 0.0, 0.06488285550570984],
+    [0.043066452622691, 0.042496218088598825, 0.0, 0.0, 0.0],
+    [0.04064995181088479, 0.0, 0.0, -0.11783367856865501, 0.0],
+    [0.0, 0.0, 0.0, 0.0, 0.0],
+])
+
+
+def trajectory_basis(progress):
+    distance = np.asarray(progress)[..., None]
+    return np.maximum(0., 1. - ((distance - TRAJECTORY_CENTERS) / TRAJECTORY_WIDTHS) ** 2) ** 2
+
+
 class Controller:
     def __init__(self):
         self.blend = SteeringBlend(grid, .3629)
@@ -51,6 +80,12 @@ class Controller:
         self.indices = np.array([0,1])
         self.env = MonzaEnv(paths=("carla",))
         self.batch = BatchMonzaEnv(1, 1, 123, env=self.env, simulator=lambda *_: None)
+        tangent = np.asarray(self.env.tangents)
+        normals = np.column_stack((-tangent[:, 1], tangent[:, 0], np.zeros(len(tangent))))
+        lateral = trajectory_basis(self.env.progress_arc[:-1]) @ TRAJECTORY[:, 1]
+        self.env.course_points = self.env.course_points + (lateral[:, None] * normals)[:, None, :]
+        self.batch.course_delta = np.roll(self.env.course_points, -1, axis=0) - self.env.course_points
+        self.distance_scale = self.batch.distance_scale.copy()
         self.tick = 0
         self.segment = None
         self.controls = np.zeros((1, 3), dtype=np.float32)
@@ -103,6 +138,10 @@ class Controller:
             self.controls[0] = (0.,1.,0.)
             action = dict(steer=0., throttle=1., brake=0., hand_brake=0., reverse=self.tick==0, target_gear=1)
         else:
+            preview, _, brake, pickup, turn = trajectory_basis(self.progress.item()) @ TRAJECTORY
+            phase = np.clip((self.progress.item() - 5535.) / 95., 0., 1.)
+            preview_scale = 1. - .08 * np.sin(np.pi * phase)**2
+            self.batch.distance_scale = self.distance_scale * preview_scale * (1. + preview)
             speed = np.linalg.norm(v, axis=1)
             obs = self.batch.observe_sophy(p, yaw, v, angular, speed, np.array([hit]),
                                            self.previous_velocity, self.progress, self.controls)
@@ -110,6 +149,9 @@ class Controller:
             probabilities = model(torch.from_numpy(np.clip((obs-mean)/std,-5,5))).numpy()
             blended = self.blend(probabilities, probabilities.argmax(axis=1))
             steer, drive = tune_controls(blended)[0]
+            if drive > -1.99:
+                drive = np.clip(drive + brake * max(-drive, 0.) + pickup * (1. - abs(drive)), -1., 1.)
+                steer *= 1. + turn
             reverse = bool(drive <= reverse_brake)
             control = np.array([np.clip(steer*1.405,-1,1),
                                 1. if reverse else min(1.,max(drive,0)*1.045),
