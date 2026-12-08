@@ -1,0 +1,21 @@
+syntax = "proto3";
+
+package roar.policy;
+
+message State {
+  repeated double values = 1;
+  bool hit = 2;
+}
+
+message Action {
+  double steer = 1;
+  double throttle = 2;
+  double brake = 3;
+  double hand_brake = 4;
+  bool reverse = 5;
+  optional int32 target_gear = 6;
+}
+
+message Reply {
+  Action action = 1;
+}

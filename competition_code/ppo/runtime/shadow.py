@@ -2,7 +2,7 @@ import os
 import sys
 from pathlib import Path
 
-from policy_wire import READY, STATE, decode_state, encode_action
+from policy_wire import HEADER, READY, decode_state, encode_action, frame, frame_size
 
 if __name__ == "__main__":
     output = os.fdopen(os.dup(sys.stdout.fileno()), "wb", buffering=0)
@@ -117,6 +117,11 @@ if __name__ == "__main__":
     controller = Controller()
     with output:
         output.write(READY)
-        while message := sys.stdin.buffer.read(STATE.size):
+        while header := sys.stdin.buffer.read(HEADER.size):
+            size = frame_size(header)
+            message = sys.stdin.buffer.read(size)
+            if len(message) != size:
+                raise EOFError("Truncated policy state")
             state, hit = decode_state(message)
-            output.write(encode_action(controller.step(np.asarray(state, dtype=np.float64), hit)))
+            action = controller.step(np.asarray(state, dtype=np.float64), hit)
+            output.write(frame(encode_action(action)))
