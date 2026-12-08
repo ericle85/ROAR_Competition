@@ -1,7 +1,7 @@
 import asyncio
 from pathlib import Path
 
-from ppo.runtime.policy_wire import HEADER, READY, decode_action, encode_state, frame, frame_size
+from ppo.runtime.policy_wire import ACTION, READY, STATE, decode_action
 
 assets = Path(__file__).resolve().parent / "ppo"
 
@@ -27,10 +27,9 @@ async def start_shadow():
 
 async def exchange(process, payload):
     async def tick():
-        process.stdin.write(frame(payload))
+        process.stdin.write(payload)
         await process.stdin.drain()
-        size = frame_size(await process.stdout.readexactly(HEADER.size))
-        return decode_action(await process.stdout.readexactly(size))
+        return decode_action(await process.stdout.readexactly(ACTION.size))
 
     try:
         return await asyncio.wait_for(tick(), 3)
@@ -60,6 +59,6 @@ class RoarCompetitionSolution:
         state = [*self.location.get_last_gym_observation(), *self.velocity.get_last_gym_observation(),
                  *self.rpy.get_last_gym_observation(), *self.vehicle._wrapped.get_angular_velocity()]
         hit = any(self.collision.get_last_observation().impulse_normal)
-        action = await exchange(self.shadow, encode_state(state, hit))
+        action = await exchange(self.shadow, STATE.pack(*state, hit))
         if action is not None:
             await self.vehicle.apply_action(action)
