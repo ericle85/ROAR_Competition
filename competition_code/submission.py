@@ -1,35 +1,41 @@
-import atexit
-import json
-import socket
-import subprocess
-import time
+import asyncio
 from pathlib import Path
-from urllib.request import urlopen
+
+from ppo.runtime.policy_wire import ACTION, READY, STATE, decode_action
 
 assets = Path(__file__).resolve().parent / "ppo"
 
 
-def start_shadow():
+async def start_shadow():
     image = "roar-competition-policy"
-    subprocess.run(["docker", "build", "--platform", "linux/amd64", "-t", image, "-f", str(assets / "runtime" / "Dockerfile"), str(assets)], check=True)
-    command = ["docker", "run", "-d", "--rm", "--platform", "linux/amd64",
-               "-p", "127.0.0.1::8766", image]
-    container = subprocess.check_output(command, text=True).strip()
-    atexit.register(subprocess.run, ["docker", "stop", container], stdout=subprocess.DEVNULL)
-    binding = subprocess.check_output(["docker", "port", container, "8766/tcp"], text=True).strip()
-    port = int(binding.rsplit(":", 1)[1])
-    for _ in range(100):
-        logs = subprocess.run(["docker", "logs", container], capture_output=True, text=True)
-        if logs.returncode:
-            break
-        if "Policy ready" in logs.stdout:
-            try:
-                with socket.create_connection(("127.0.0.1", port), timeout=0.25):
-                    return f"http://127.0.0.1:{port}/tick"
-            except OSError:
-                pass
-        time.sleep(0.1)
-    raise RuntimeError(f"RoarSim shadow did not start: {logs.stdout}{logs.stderr}")
+    build = await asyncio.create_subprocess_exec(
+        "docker", "build", "--platform", "linux/amd64", "-t", image,
+        "-f", str(assets / "runtime" / "Dockerfile"), str(assets))
+    if await build.wait():
+        raise RuntimeError("RoarSim policy image build failed")
+    process = await asyncio.create_subprocess_exec(
+        "docker", "run", "-i", "--rm", "--platform", "linux/amd64", image,
+        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE)
+    try:
+        if await asyncio.wait_for(process.stdout.readexactly(len(READY)), 30) != READY:
+            raise RuntimeError("Invalid RoarSim policy startup response")
+    except BaseException:
+        process.stdin.close()
+        raise
+    return process
+
+
+async def exchange(process, payload):
+    async def tick():
+        process.stdin.write(payload)
+        await process.stdin.drain()
+        return decode_action(await process.stdout.readexactly(ACTION.size))
+
+    try:
+        return await asyncio.wait_for(tick(), 3)
+    except BaseException:
+        process.stdin.close()
+        raise
 
 
 class RoarCompetitionSolution:
@@ -47,14 +53,12 @@ class RoarCompetitionSolution:
             command.close()
 
     async def initialize(self):
-        self.shadow = start_shadow()
+        self.shadow = await start_shadow()
 
     async def step(self):
         state = [*self.location.get_last_gym_observation(), *self.velocity.get_last_gym_observation(),
                  *self.rpy.get_last_gym_observation(), *self.vehicle._wrapped.get_angular_velocity()]
         hit = any(self.collision.get_last_observation().impulse_normal)
-        payload = json.dumps(dict(state=list(map(float, state)), hit=hit), allow_nan=False).encode()
-        with urlopen(self.shadow, data=payload, timeout=3) as response:
-            action = json.load(response)
+        action = await exchange(self.shadow, STATE.pack(*state, hit))
         if action is not None:
             await self.vehicle.apply_action(action)

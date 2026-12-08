@@ -1,6 +1,12 @@
-import json
-from http.server import BaseHTTPRequestHandler, HTTPServer
+import os
+import sys
 from pathlib import Path
+
+from policy_wire import READY, STATE, decode_state, encode_action
+
+if __name__ == "__main__":
+    output = os.fdopen(os.dup(sys.stdout.fileno()), "wb", buffering=0)
+    os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
 
 import numpy as np
 import torch
@@ -107,34 +113,10 @@ class Controller:
         return action
 
 
-class Handler(BaseHTTPRequestHandler):
-    def do_POST(self):
-        try:
-            n = int(self.headers.get("Content-Length", "0"))
-            if self.path != "/tick" or not 0 < n < 4096:
-                raise ValueError()
-            data = json.loads(self.rfile.read(n))
-            state = np.asarray(data["state"], dtype=np.float64)
-            hit = data["hit"]
-            if state.shape != (12,) or not np.isfinite(state).all() or type(hit) is not bool:
-                raise ValueError()
-            if np.max(np.abs(state)) > 1e6:
-                raise ValueError()
-        except (KeyError, ValueError, TypeError, OverflowError):
-            self.send_error(400)
-            return
-        out = json.dumps(controller.step(state, hit), allow_nan=False).encode()
-        self.send_response(200)
-        self.send_header("Content-Length", str(len(out)))
-        self.end_headers()
-        self.wfile.write(out)
-
-    def log_message(self, *args):
-        pass
-
-
 if __name__ == "__main__":
     controller = Controller()
-    with HTTPServer(("0.0.0.0", 8766), Handler) as server:
-        print("Policy ready", flush=True)
-        server.serve_forever()
+    with output:
+        output.write(READY)
+        while message := sys.stdin.buffer.read(STATE.size):
+            state, hit = decode_state(message)
+            output.write(encode_action(controller.step(np.asarray(state, dtype=np.float64), hit)))
