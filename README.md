@@ -1,3 +1,5 @@
-# ROAR_Competition
+# Fall 26 ROAR Competition 
 
-Starter code for the ROAR competition. There's a [documentation](https://roar.gitbook.io/roar-competition-documentation/) accompanying this repository.
+1st place, 308.5s for 3 laps
+
+training: https://github.com/ericle85/RoarRL
